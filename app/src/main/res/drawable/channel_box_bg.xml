@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 1. TV Remote Focus State (Jab remote cursor box par ho) -->
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#2A3C53" />
+            <stroke android:width="3dp" android:color="#00E5FF" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+
+    <!-- 2. Currently Playing Channel State -->
+    <item android:state_activated="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#212C3D" />
+            <stroke android:width="2dp" android:color="#007ACC" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+
+    <!-- 3. Normal State -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#212C3D" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+</selector>

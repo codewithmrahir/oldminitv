@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 1. Jab TV Remote ka cursor is item par aayega (Focused) -->
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <!-- Video jaisa subtle red tinted background -->
+            <solid android:color="#4DFF3B30" />
+            <!-- Video jaisa reddish-coral border -->
+            <stroke android:width="2.5dp" android:color="#FF5252" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+
+    <!-- 2. Jab item click/select ho (Activated) -->
+    <item android:state_activated="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#26364A" />
+            <stroke android:width="2dp" android:color="#FF5252" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+
+    <!-- 3. Default state (Bina focus ke normal dark box) -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#1A2432" />
+            <stroke android:width="1dp" android:color="#223042" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+
+</selector>
