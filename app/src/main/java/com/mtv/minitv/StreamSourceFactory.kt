@@ -20,6 +20,9 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.CookieHandler
+import java.net.CookieManager
+import java.net.CookiePolicy
 import java.net.URLDecoder
 import java.util.UUID
 
@@ -28,6 +31,8 @@ object StreamSourceFactory {
 
     private const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    const val JIO_MOBILE_USER_AGENT =
+        "plaYtv/7.1.3 (Linux;Android 13) ExoPlayerLib/2.11.7"
 
     data class ResolvedStream(
         val url: String,
@@ -172,12 +177,20 @@ object StreamSourceFactory {
     }
 
     fun createMediaSource(server: StreamServer, channel: Channel? = null): MediaSource {
+        val existingHandler = CookieHandler.getDefault()
+        if (existingHandler == null) {
+            CookieHandler.setDefault(CookieManager(null, CookiePolicy.ACCEPT_ALL))
+        } else if (existingHandler is CookieManager) {
+            existingHandler.cookieStore.removeAll()
+        }
+
         val resolved = resolveServer(server, channel)
-        val userAgent = resolved.headers.entries
+        val explicitUserAgent = resolved.headers.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
             ?.takeIf { it.isNotBlank() }
-            ?: DEFAULT_USER_AGENT
+
+        val userAgent = explicitUserAgent ?: selectDefaultUserAgent(resolved.url, resolved.mimeType)
 
         val requestHeaders = LinkedHashMap<String, String>()
         for ((k, v) in resolved.headers) {
@@ -241,6 +254,16 @@ object StreamSourceFactory {
         }
     }
 
+    private fun selectDefaultUserAgent(url: String, mimeType: String?): String {
+        val lower = url.lowercase()
+        val isJioOrMobileDash = lower.contains("jiotv") ||
+            lower.contains("jiomblive") ||
+            lower.contains("jio") ||
+            lower.contains("bpk-tv") ||
+            mimeType == MimeTypes.APPLICATION_MPD
+        return if (isJioOrMobileDash) JIO_MOBILE_USER_AGENT else DEFAULT_USER_AGENT
+    }
+
     private fun buildDrmSessionManager(
         resolved: ResolvedStream,
         httpDataSourceFactory: DefaultHttpDataSource.Factory
@@ -249,10 +272,14 @@ object StreamSourceFactory {
             return null
         }
 
-        // 1. Inline ClearKey (kid:key pairs or JWK JSON)
+        // 1. Inline ClearKey (kid:key pairs, {"kid":"key"} map, or JWK JSON)
         if (resolved.drmScheme == "clearkey") {
+            val trimmedLicense = resolved.drmLicense.trim()
+            val isAlreadyJwk = trimmedLicense.startsWith("{") &&
+                try { JSONObject(trimmedLicense).has("keys") } catch (_: Exception) { false }
+
             val jwkJson = when {
-                resolved.drmLicense.trim().startsWith("{") -> resolved.drmLicense.trim()
+                isAlreadyJwk -> trimmedLicense
                 resolved.clearKeyPairs.isNotEmpty() -> buildClearKeyJwk(resolved.clearKeyPairs)
                 else -> null
             }
@@ -268,13 +295,32 @@ object StreamSourceFactory {
 
         // 2. Remote License Server URL (Widevine / PlayReady / remote ClearKey)
         if (resolved.drmLicense.startsWith("http", ignoreCase = true)) {
+            val pipeIdx = resolved.drmLicense.indexOf('|')
+            val cleanLicenseUrl = if (pipeIdx != -1) {
+                resolved.drmLicense.substring(0, pipeIdx).trim()
+            } else {
+                resolved.drmLicense.trim()
+            }
+            val licenseHeaders = LinkedHashMap(resolved.headers)
+            if (pipeIdx != -1) {
+                val rawParams = resolved.drmLicense.substring(pipeIdx + 1)
+                for (part in rawParams.split('&', '|')) {
+                    val eqIdx = part.indexOf('=')
+                    if (eqIdx > 0) {
+                        val k = decodeParamSafe(part.substring(0, eqIdx)).trim()
+                        val v = decodeParamSafe(part.substring(eqIdx + 1)).trim()
+                        putNormalizedHeader(licenseHeaders, k, v)
+                    }
+                }
+            }
+
             val drmUuid: UUID = when (resolved.drmScheme) {
                 "clearkey" -> C.CLEARKEY_UUID
                 "playready" -> C.PLAYREADY_UUID
                 else -> C.WIDEVINE_UUID
             }
-            val callback = HttpMediaDrmCallback(resolved.drmLicense, httpDataSourceFactory)
-            for ((k, v) in resolved.headers) {
+            val callback = HttpMediaDrmCallback(cleanLicenseUrl, httpDataSourceFactory)
+            for ((k, v) in licenseHeaders) {
                 callback.setKeyRequestProperty(k, v)
             }
             return DefaultDrmSessionManager.Builder()
@@ -337,14 +383,26 @@ object StreamSourceFactory {
         if (trimmed.startsWith("{")) {
             return try {
                 val obj = JSONObject(trimmed)
-                val keysArray = obj.optJSONArray("keys") ?: JSONArray()
                 val list = ArrayList<Pair<String, String>>()
-                for (i in 0 until keysArray.length()) {
-                    val item = keysArray.getJSONObject(i)
-                    val kid = item.optString("kid", "")
-                    val k = item.optString("k", "")
-                    if (kid.isNotBlank() && k.isNotBlank()) {
-                        list.add(kid to k)
+                if (obj.has("keys")) {
+                    val keysArray = obj.optJSONArray("keys") ?: JSONArray()
+                    for (i in 0 until keysArray.length()) {
+                        val item = keysArray.getJSONObject(i)
+                        val kid = item.optString("kid", "")
+                        val k = item.optString("k", "")
+                        if (kid.isNotBlank() && k.isNotBlank()) {
+                            list.add(kid to k)
+                        }
+                    }
+                } else {
+                    // Also support simple {"kid": "key"} ClearKey JSON map
+                    val iter = obj.keys()
+                    while (iter.hasNext()) {
+                        val kid = iter.next()
+                        val k = obj.optString(kid, "")
+                        if (kid.isNotBlank() && k.isNotBlank()) {
+                            list.add(kid to k)
+                        }
                     }
                 }
                 list

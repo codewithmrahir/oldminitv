@@ -106,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var hasFreshNetworkFeed: Boolean = false
     private var retriedCurrentChannelOnAuthError: Boolean = false
+    private var retriedWithMobileUa: Boolean = false
+    private var retriedWithAltMime: Boolean = false
 
     private fun isRunningOnTV(): Boolean {
         return try {
@@ -422,6 +424,8 @@ class MainActivity : AppCompatActivity() {
         currentSelectedChannel = channel
         currentServerIndex = 0
         retriedCurrentChannelOnAuthError = false
+        retriedWithMobileUa = false
+        retriedWithAltMime = false
         val servers = getChannelServers(channel)
         playerContainer.visibility = View.VISIBLE
         setupServerTabs(channel)
@@ -471,9 +475,45 @@ class MainActivity : AppCompatActivity() {
 
                         val httpCause = findHttpErrorCause(error)
                         val channel = currentSelectedChannel
-                        val serverCount = channel?.let { getChannelServers(it).size } ?: 0
-                        if (channel != null && currentServerIndex + 1 < serverCount) {
+                        val servers = channel?.let { getChannelServers(it) }.orEmpty()
+
+                        if (channel != null &&
+                            currentServerIndex in servers.indices &&
+                            !retriedWithMobileUa &&
+                            httpCause != null &&
+                            (httpCause.responseCode == 401 || httpCause.responseCode == 403)
+                        ) {
+                            retriedWithMobileUa = true
+                            val activeServer = servers[currentServerIndex]
+                            val mobileHeaders = LinkedHashMap(activeServer.headers).apply {
+                                put("User-Agent", StreamSourceFactory.JIO_MOBILE_USER_AGENT)
+                            }
+                            playStream(activeServer.copy(headers = mobileHeaders), channel)
+                            return
+                        }
+
+                        if (channel != null &&
+                            currentServerIndex in servers.indices &&
+                            !retriedWithAltMime &&
+                            (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED)
+                        ) {
+                            retriedWithAltMime = true
+                            val activeServer = servers[currentServerIndex]
+                            val currentMime = StreamSourceFactory.resolveServer(activeServer, channel).mimeType
+                            val nextMime = if (currentMime == androidx.media3.common.MimeTypes.APPLICATION_MPD) {
+                                androidx.media3.common.MimeTypes.APPLICATION_M3U8
+                            } else {
+                                androidx.media3.common.MimeTypes.APPLICATION_MPD
+                            }
+                            playStream(activeServer.copy(mimeType = nextMime), channel)
+                            return
+                        }
+
+                        if (channel != null && currentServerIndex + 1 < servers.size) {
                             val nextServerIndex = currentServerIndex + 1
+                            retriedWithMobileUa = false
+                            retriedWithAltMime = false
                             Toast.makeText(
                                 this@MainActivity,
                                 "Server ${currentServerIndex + 1} Offline. Switching...",
@@ -1251,9 +1291,18 @@ class MainActivity : AppCompatActivity() {
 
             when {
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
+                    currentDrmScheme = ""
+                    currentDrmLicense = ""
+                    currentHeaders.clear()
                     currentName = line.substringAfterLast(',', "").trim()
                     currentLogo = extractM3uAttr(line, "tvg-logo")
                     currentCategory = extractM3uAttr(line, "group-title").ifBlank { "All" }
+                    val infUa = extractM3uAttr(line, "http-user-agent").ifBlank { extractM3uAttr(line, "user-agent") }
+                    if (infUa.isNotEmpty()) currentHeaders["User-Agent"] = infUa
+                    val infRef = extractM3uAttr(line, "http-referrer").ifBlank { extractM3uAttr(line, "referer") }
+                    if (infRef.isNotEmpty()) currentHeaders["Referer"] = infRef
+                    val infCookie = extractM3uAttr(line, "http-cookie").ifBlank { extractM3uAttr(line, "cookie") }
+                    if (infCookie.isNotEmpty()) currentHeaders["Cookie"] = infCookie
                 }
 
                 line.startsWith("#KODIPROP:", ignoreCase = true) -> {
@@ -1394,14 +1443,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun extractHeaders(obj: JSONObject): Map<String, String> {
         val headers = LinkedHashMap<String, String>()
-        val headersObj = obj.optJSONObject("headers")
-        if (headersObj != null) {
-            val keys = headersObj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = headersObj.optString(k, "")
-                if (k.isNotBlank() && v.isNotBlank()) {
-                    headers[k] = v
+        for (fieldName in listOf("headers", "httpHeaders", "header")) {
+            val raw = obj.opt(fieldName)
+            when (raw) {
+                is JSONObject -> {
+                    val keys = raw.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = raw.optString(k, "")
+                        if (k.isNotBlank() && v.isNotBlank()) {
+                            headers[k] = v
+                        }
+                    }
+                }
+                is String -> {
+                    if (raw.isNotBlank()) {
+                        headers.putAll(parseHeaderString(raw))
+                    }
                 }
             }
         }
