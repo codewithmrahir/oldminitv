@@ -60,9 +60,8 @@ dependencies {
 
     // Image Loader (Channel Logo ke liye)
     implementation("com.github.bumptech.glide:glide:5.0.9")
-    // Official LibVLC engine (Dolby AC-3, E-AC-3, MP2 audio decoders ke liye)
-    implementation("org.videolan.android:libvlc-all:3.6.0-eap13")
-        // LibVLC dependency
-        implementation("org.videolan.android:libvlc-all:3.6.0")
-    implementation("com.android.volley:volley:1.2.1")
+    // LibVLC removed per user request
+    // implementation("org.videolan.android:libvlc-all:3.6.0-eap13")
+    // implementation("org.videolan.android:libvlc-all:3.6.0")
+    // implementation("com.android.volley:volley:1.2.1")
     }

@@ -47,7 +47,8 @@ class ChannelAdapter(
                     .load(logoUrl)
                     .placeholder(android.R.drawable.ic_menu_gallery)
                     .error(android.R.drawable.ic_menu_report_image)
-                    .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.ALL)
+                    .diskCacheStrategy(DiskCacheStrategy.ALL)
+                    .dontAnimate()
                     .into(holder.ivLogo)
             } else {
                 holder.ivLogo.setImageResource(android.R.drawable.ic_menu_gallery)

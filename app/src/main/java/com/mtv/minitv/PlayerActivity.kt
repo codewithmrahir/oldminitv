@@ -16,9 +16,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -32,9 +34,6 @@ class PlayerActivity : AppCompatActivity() {
     private var isScreenLocked = false
     private var currentResizeModeIndex = 0
 
-    // LibVLC Audio Engine Helper Instance
-    private var vlcAudioPlayer: VlcAudioPlayer? = null
-
     private var currentChannel: Channel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,9 +46,6 @@ class PlayerActivity : AppCompatActivity() {
 
         playerView = findViewById(R.id.playerView)
         serverContainer = findViewById(R.id.serverContainer)
-
-        // VLC Audio Engine Initialize
-        vlcAudioPlayer = VlcAudioPlayer(this)
 
         val channel = intent.getSerializableExtra("CHANNEL_DATA") as? Channel
         currentChannel = channel
@@ -110,25 +106,30 @@ class PlayerActivity : AppCompatActivity() {
 
     @OptIn(UnstableApi::class)
     private fun initializePlayer() {
-        val trackSelector = DefaultTrackSelector(this).apply {
-            setParameters(
-                buildUponParameters()
-                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
-            )
-        }
+        val trackSelector = DefaultTrackSelector(this)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
 
         player = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
             .build()
             .also { exoPlayer ->
                 playerView.player = exoPlayer
-
-                // ExoPlayer ka audio mute karein taaki sirf LibVLC ki aawaz aaye
-                exoPlayer.volume = 0f
+                exoPlayer.volume = 1.0f
+                exoPlayer.setWakeMode(C.WAKE_MODE_NETWORK)
+                exoPlayer.setHandleAudioBecomingNoisy(true)
 
                 exoPlayer.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
+                        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                            exoPlayer.seekToDefaultPosition()
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
+                            return
+                        }
                         Toast.makeText(
                             this@PlayerActivity,
                             "Server offline or stream format unsupported (${error.errorCodeName}).",
@@ -139,6 +140,10 @@ class PlayerActivity : AppCompatActivity() {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
                             findViewById<ImageView>(R.id.btnPlayPause).setImageResource(android.R.drawable.ic_media_pause)
+                        } else if (playbackState == Player.STATE_ENDED && exoPlayer.isCurrentMediaItemLive) {
+                            exoPlayer.seekToDefaultPosition()
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
                         }
                     }
                 })
@@ -147,8 +152,6 @@ class PlayerActivity : AppCompatActivity() {
 
     @OptIn(UnstableApi::class)
     private fun playStream(server: StreamServer) {
-        val resolved = StreamSourceFactory.resolveServer(server, currentChannel)
-        // 1. ExoPlayer par Video chalayein
         player?.let { exoPlayer ->
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
@@ -157,9 +160,6 @@ class PlayerActivity : AppCompatActivity() {
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
-
-        // 2. Parallel mein LibVLC se Audio chalayein
-        vlcAudioPlayer?.playAudio(resolved.url)
     }
 
     private fun setupControls() {
@@ -170,11 +170,9 @@ class PlayerActivity : AppCompatActivity() {
             player?.let {
                 if (it.isPlaying) {
                     it.pause()
-                    vlcAudioPlayer?.pause()
                     btnPlayPause.setImageResource(android.R.drawable.ic_media_play)
                 } else {
                     it.play()
-                    vlcAudioPlayer?.resume()
                     btnPlayPause.setImageResource(android.R.drawable.ic_media_pause)
                 }
             }
@@ -231,14 +229,11 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         player?.pause()
-        vlcAudioPlayer?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         player?.release()
         player = null
-        vlcAudioPlayer?.release()
-        vlcAudioPlayer = null
     }
 }

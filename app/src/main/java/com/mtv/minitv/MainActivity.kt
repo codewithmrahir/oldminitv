@@ -23,23 +23,25 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer
-import com.android.volley.Request
-import com.android.volley.toolbox.StringRequest
-import com.android.volley.toolbox.Volley
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
 
 
 class MainActivity : AppCompatActivity() {
@@ -69,13 +71,10 @@ class MainActivity : AppCompatActivity() {
     private val syncHandler = Handler(Looper.getMainLooper())
     private var syncRunnable: Runnable? = null
 
-    // LibVLC instances
-    private var libVLC: LibVLC? = null
-    private var vlcMediaPlayer: MediaPlayer? = null
-
     private var isFullscreen = false
     private var isScreenLocked = false
     private var areControlsVisible = true
+    private var isUserPaused = false
     private var currentResizeModeIndex = 0
     private var selectedCategory = "All"
 
@@ -97,23 +96,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Default channels mutable list taaki Gist update hone par clear/add ho sake
-    private val allChannels = arrayListOf(
-        Channel(
-            name = "Sony SAB HD",
-            logoUrl = "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/india/sony-sab-in.png",
-            serverList = listOf("https://sliv.tgaadi.workers.dev/sabhd.m3u8"),
-            category = "Entertainment"
-        ),
-        Channel(
-            name = "Sony Pal SD",
-            logoUrl = "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/india/sony-pal-in.png",
-            serverList = listOf("https://sliv.tgaadi.workers.dev/sonypalsd.m3u8"),
-            category = "Entertainment"
-        )
-    )
-
-    private val displayedList = ArrayList(allChannels)
+    private val allChannels = ArrayList<Channel>()
+    private val displayedList = ArrayList<Channel>()
+    private val fetchExecutor = Executors.newSingleThreadExecutor()
+    private val drawableIdCache = HashMap<String, Int>()
+    @Volatile
+    private var lastAppliedFeedSignature: String = ""
 
     private fun isRunningOnTV(): Boolean {
         return try {
@@ -168,33 +156,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         initViews()
-        initLibVlc()
         setupSystemWindowInsets()
         setupCategories()
         setupTopBarActions()
-        allChannels.sortBy { it.name.lowercase() }
-        displayedList.clear()
-        displayedList.addAll(allChannels)
         setupRecyclerView()
         initializePlayer()
         setupPlayerActions()
 
-        // Gist se channels load karein
+        // Remote feed se channels load karein
         fetchChannelsGist()
-    }
-
-    private fun initLibVlc() {
-        val args = arrayListOf(
-            "--aout=opensles",
-            "--audio-time-stretch",
-            "--no-video",
-            "--network-caching=300",
-            "--live-caching=300",
-            "--clock-jitter=0",
-            "--clock-synchro=0"
-        )
-        libVLC = LibVLC(this, args)
-        vlcMediaPlayer = MediaPlayer(libVLC)
     }
 
     private fun initViews() {
@@ -226,8 +196,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupCategories() {
-        val categories = listOf("All", "Entertainment", "Movies", "Kids", "News", "Sports")
+        val dynamicCategories = LinkedHashSet<String>()
+        for (channel in allChannels) {
+            val cat = channel.category.trim()
+            if (cat.isNotEmpty() && !cat.equals("All", ignoreCase = true)) {
+                dynamicCategories.add(cat)
+            }
+        }
+
         categoryContainer.removeAllViews()
+        if (dynamicCategories.isEmpty()) {
+            selectedCategory = "All"
+            categoryScrollView.visibility = View.GONE
+            return
+        }
+
+        if (!isFullscreen) {
+            categoryScrollView.visibility = View.VISIBLE
+        }
+
+        val categories = ArrayList<String>(dynamicCategories.size + 1)
+        categories.add("All")
+        categories.addAll(dynamicCategories)
+
+        if (categories.none { it.equals(selectedCategory, ignoreCase = true) }) {
+            selectedCategory = "All"
+        }
 
         for (cat in categories) {
             val tvCategory = TextView(this).apply {
@@ -394,7 +388,6 @@ class MainActivity : AppCompatActivity() {
                 displayedList.add(channel)
             }
         }
-        displayedList.sortBy { it.name.lowercase() }
 
         adapter.notifyDataSetChanged()
     }
@@ -402,6 +395,8 @@ class MainActivity : AppCompatActivity() {
     private fun setupRecyclerView() {
         val spanCount = if (isRunningOnTV()) 4 else 3
         rvChannels.layoutManager = GridLayoutManager(this, spanCount)
+        rvChannels.setHasFixedSize(true)
+        rvChannels.setItemViewCacheSize(24)
 
         adapter = ChannelAdapter(displayedList) { position, selectedChannel ->
             onChannelSelected(selectedChannel)
@@ -427,25 +422,38 @@ class MainActivity : AppCompatActivity() {
 
     @OptIn(UnstableApi::class)
     private fun initializePlayer() {
-        val trackSelector = DefaultTrackSelector(this).apply {
-            setParameters(
-                buildUponParameters()
-                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
+        val trackSelector = DefaultTrackSelector(this)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                15_000,
+                50_000,
+                2_500,
+                5_000
             )
-        }
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
 
         player = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
             .build()
             .also { exoPlayer ->
                 playerView.player = exoPlayer
 
                 // Full normal audio on karein
                 exoPlayer.volume = 1.0f
+                exoPlayer.setWakeMode(C.WAKE_MODE_NETWORK)
+                exoPlayer.setHandleAudioBecomingNoisy(true)
 
                 exoPlayer.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
+                        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                            exoPlayer.seekToDefaultPosition()
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
+                            return
+                        }
+
                         val channel = currentSelectedChannel
                         val serverCount = channel?.let { getChannelServers(it).size } ?: 0
                         if (channel != null && currentServerIndex + 1 < serverCount) {
@@ -468,6 +476,10 @@ class MainActivity : AppCompatActivity() {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
                             btnPlayPause.setImageResource(android.R.drawable.ic_media_pause)
+                        } else if (playbackState == Player.STATE_ENDED && exoPlayer.isCurrentMediaItemLive) {
+                            exoPlayer.seekToDefaultPosition()
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
                         }
                     }
                 })
@@ -476,11 +488,10 @@ class MainActivity : AppCompatActivity() {
 
     @OptIn(UnstableApi::class)
     private fun playStream(server: StreamServer, channel: Channel? = currentSelectedChannel) {
-        // 1. LibVLC ko band karein taaki CPU free rahe aur app hang na ho
-        vlcMediaPlayer?.stop()
-
-        // 2. ExoPlayer DASH (.mpd + ClearKey/Widevine + Headers) aur HLS dono handle karega
+        isUserPaused = false
         player?.let { exo ->
+            exo.stop()
+            exo.clearMediaItems()
             exo.volume = 1.0f
             val mediaSource = StreamSourceFactory.createMediaSource(server, channel)
             exo.setMediaSource(mediaSource)
@@ -488,13 +499,14 @@ class MainActivity : AppCompatActivity() {
             exo.playWhenReady = true
         }
     }
+
     private fun setupPlayerActions() {
         btnClosePlayer.setOnClickListener {
             if (isFullscreen) {
                 toggleFullscreen(false)
             } else {
                 player?.stop()
-                vlcMediaPlayer?.stop()
+                player?.clearMediaItems()
                 playerContainer.visibility = View.GONE
                 adapter.setSelected(-1)
             }
@@ -503,12 +515,12 @@ class MainActivity : AppCompatActivity() {
         btnPlayPause.setOnClickListener {
             player?.let { exo ->
                 if (exo.isPlaying) {
+                    isUserPaused = true
                     exo.pause()
-                    vlcMediaPlayer?.pause()
                     btnPlayPause.setImageResource(android.R.drawable.ic_media_play)
                 } else {
+                    isUserPaused = false
                     exo.play()
-                    vlcMediaPlayer?.play()
                     btnPlayPause.setImageResource(android.R.drawable.ic_media_pause)
                 }
             }
@@ -614,7 +626,7 @@ class MainActivity : AppCompatActivity() {
 
             hideSystemUI(false)
             headerLayout.visibility = View.VISIBLE
-            categoryScrollView.visibility = View.VISIBLE
+            categoryScrollView.visibility = if (categoryContainer.childCount > 0) View.VISIBLE else View.GONE
             rvChannels.visibility = View.VISIBLE
 
             val density = resources.displayMetrics.density
@@ -706,12 +718,12 @@ class MainActivity : AppCompatActivity() {
 
         if (playerContainer.visibility == View.VISIBLE) {
             player?.stop()
-            vlcMediaPlayer?.stop()
+            player?.clearMediaItems()
             playerContainer.visibility = View.GONE
             isFullscreen = false
 
             headerLayout.visibility = View.VISIBLE
-            categoryScrollView.visibility = View.VISIBLE
+            categoryScrollView.visibility = if (categoryContainer.childCount > 0) View.VISIBLE else View.GONE
             rvChannels.visibility = View.VISIBLE
 
             if (isTv) {
@@ -728,22 +740,26 @@ class MainActivity : AppCompatActivity() {
         super.onBackPressed()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (playerContainer.visibility == View.VISIBLE && !isUserPaused) {
+            player?.play()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         player?.pause()
-        vlcMediaPlayer?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        syncRunnable?.let { syncHandler.removeCallbacks(it) } // <-- Ye line add karein
+        fetchExecutor.shutdownNow()
+        syncRunnable?.let { syncHandler.removeCallbacks(it) }
         hideHandler.removeCallbacks(hideControlsRunnable)
         hideHandler.removeCallbacks(hideLockRunnable)
         player?.release()
         player = null
-        vlcMediaPlayer?.stop()
-        vlcMediaPlayer?.release()
-        libVLC?.release()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -794,141 +810,234 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchChannelsGist() {
         val baseUrl = "https://minitv-b3742-default-rtdb.firebaseio.com/Channel.json"
-        fetchChannelsFromUrl("$baseUrl?t=${System.currentTimeMillis()}", depth = 0)
-    }
+        val prefs = getSharedPreferences("MiniTvChannelCache", Context.MODE_PRIVATE)
 
-    private fun fetchChannelsFromUrl(url: String, depth: Int) {
-        val stringRequest = object : com.android.volley.toolbox.StringRequest(
-            Method.GET,
-            url,
-            { response ->
+        fetchExecutor.execute {
+            // 1. Instant cache-first load (<10ms) so channels appear immediately
+            val cachedRaw = prefs.getString("cached_raw_feed", null)
+            if (!cachedRaw.isNullOrBlank()) {
                 try {
-                    val trimmed = response.trim()
-                    val fetchedList = ArrayList<Channel>()
-                    var firstFallbackUrl: String? = null
-                    var baseStreamUrl = ""
-
-                    when {
-                        trimmed.startsWith("[") -> {
-                            val jsonArray = JSONArray(trimmed)
-                            for (i in 0 until jsonArray.length()) {
-                                val item = jsonArray.opt(i)
-                                when (item) {
-                                    is JSONObject -> {
-                                        parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
-                                    }
-                                    is String -> {
-                                        val str = item.trim()
-                                        if (str.startsWith("http", ignoreCase = true)) {
-                                            if (firstFallbackUrl == null) firstFallbackUrl = str
-                                            if (baseStreamUrl.isEmpty()) baseStreamUrl = str
-                                        }
-                                    }
-                                }
+                    val cachedResult = parseFeedPayload(cachedRaw)
+                    if (cachedResult.channels.isNotEmpty()) {
+                        val sig = "${cachedRaw.length}:${cachedRaw.hashCode()}"
+                        lastAppliedFeedSignature = sig
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                applyFetchedChannels(cachedResult.channels, showToast = false)
                             }
-                        }
-
-                        trimmed.startsWith("{") -> {
-                            val rootObj = JSONObject(trimmed)
-                            val nestedArray = rootObj.optJSONArray("channels")
-                                ?: rootObj.optJSONArray("Channel")
-                                ?: rootObj.optJSONArray("data")
-
-                            if (nestedArray != null) {
-                                for (i in 0 until nestedArray.length()) {
-                                    val item = nestedArray.opt(i)
-                                    if (item is JSONObject) {
-                                        parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
-                                    } else if (item is String && item.startsWith("http", ignoreCase = true)) {
-                                        if (firstFallbackUrl == null) firstFallbackUrl = item.trim()
-                                        if (baseStreamUrl.isEmpty()) baseStreamUrl = item.trim()
-                                    }
-                                }
-                            } else if (rootObj.has("name") && (rootObj.has("serverList") || rootObj.has("servers") || rootObj.has("url"))) {
-                                parseChannelObject(rootObj, baseStreamUrl)?.let { fetchedList.add(it) }
-                            } else {
-                                val keys = rootObj.keys()
-                                while (keys.hasNext()) {
-                                    val key = keys.next()
-                                    val value = rootObj.opt(key)
-                                    when (value) {
-                                        is JSONObject -> {
-                                            parseChannelObject(value, baseStreamUrl)?.let { fetchedList.add(it) }
-                                        }
-                                        is String -> {
-                                            val str = value.trim()
-                                            if (str.startsWith("http", ignoreCase = true)) {
-                                                if (firstFallbackUrl == null) firstFallbackUrl = str
-                                                if (baseStreamUrl.isEmpty()) baseStreamUrl = str
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        trimmed.startsWith("#EXTM3U", ignoreCase = true) || trimmed.contains("#EXTINF", ignoreCase = true) -> {
-                            fetchedList.addAll(parseM3uChannels(trimmed))
-                        }
-
-                        trimmed.startsWith("http", ignoreCase = true) -> {
-                            firstFallbackUrl = trimmed.lines().first().trim()
                         }
                     }
+                } catch (_: Exception) {
+                }
+            }
 
-                    if (fetchedList.isEmpty() && firstFallbackUrl != null && depth < 2) {
-                        val nextUrl = firstFallbackUrl
-                        fetchChannelsFromUrl(nextUrl, depth + 1)
-                    } else if (fetchedList.isNotEmpty()) {
-                        allChannels.clear()
-                        allChannels.addAll(fetchedList)
-                        allChannels.sortBy { it.name.lowercase() }
-                        filterChannels(etSearch.text.toString())
+            // 2. Fast background refresh with GZIP + connection reuse + ETag
+            fetchChannelsFromUrlSync(baseUrl, prefs, depth = 0)
+        }
+    }
 
-                        if (isRunningOnTV() && displayedList.isNotEmpty()) {
-                            rvChannels.requestFocus()
+    private data class ParsedFeedResult(
+        val channels: List<Channel>,
+        val fallbackUrl: String?
+    )
+
+    private fun fetchChannelsFromUrlSync(
+        url: String,
+        prefs: android.content.SharedPreferences,
+        depth: Int
+    ) {
+        var connection: HttpURLConnection? = null
+        val hasCachedChannels = lastAppliedFeedSignature.isNotEmpty()
+        try {
+            val cachedEtag = if (depth == 0) prefs.getString("cached_etag", null) else null
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile)")
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+                setRequestProperty("Accept-Encoding", "gzip")
+                if (!cachedEtag.isNullOrBlank() && hasCachedChannels) {
+                    setRequestProperty("If-None-Match", cachedEtag)
+                }
+            }
+
+            val statusCode = connection.responseCode
+            if (statusCode == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return
+            }
+            if (statusCode !in 200..299) {
+                if (!hasCachedChannels) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Failed to load channels (Code: $statusCode)",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
+                    }
+                }
+                return
+            }
 
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Loaded ${allChannels.size} channels",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    } else {
+            val inputStream = if ("gzip".equals(connection.contentEncoding, ignoreCase = true)) {
+                GZIPInputStream(connection.inputStream)
+            } else {
+                connection.inputStream
+            }
+            val rawResponse = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use {
+                it.readText()
+            }
+            val newEtag = connection.getHeaderField("ETag")
+            val trimmed = rawResponse.trim()
+            val parsed = parseFeedPayload(trimmed)
+
+            if (parsed.channels.isEmpty() && parsed.fallbackUrl != null && depth < 2) {
+                fetchChannelsFromUrlSync(parsed.fallbackUrl, prefs, depth + 1)
+                return
+            }
+
+            if (parsed.channels.isNotEmpty()) {
+                val newSig = "${trimmed.length}:${trimmed.hashCode()}"
+                prefs.edit().apply {
+                    putString("cached_raw_feed", trimmed)
+                    if (!newEtag.isNullOrBlank()) putString("cached_etag", newEtag)
+                    apply()
+                }
+
+                if (newSig != lastAppliedFeedSignature) {
+                    val hadChannelsBefore = lastAppliedFeedSignature.isNotEmpty()
+                    lastAppliedFeedSignature = newSig
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            applyFetchedChannels(parsed.channels, showToast = !hadChannelsBefore)
+                        }
+                    }
+                }
+            } else if (!hasCachedChannels) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
                         Toast.makeText(
                             this@MainActivity,
                             "No channels found in feed",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    Toast.makeText(
-                        this@MainActivity,
-                        "JSON Parse Error: ${e.message}",
-                        Toast.LENGTH_SHORT
-                    ).show()
                 }
-            },
-            { error ->
-                val statusCode = error.networkResponse?.statusCode ?: 0
-                Toast.makeText(
-                    this@MainActivity,
-                    "Failed to load channels (Code: $statusCode)",
-                    Toast.LENGTH_SHORT
-                ).show()
             }
-        ) {
-            override fun getHeaders(): MutableMap<String, String> {
-                val headers = HashMap<String, String>()
-                headers["User-Agent"] = "Mozilla/5.0 (Android; Mobile)"
-                headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-                headers["Pragma"] = "no-cache"
-                return headers
+        } catch (e: Exception) {
+            e.printStackTrace()
+            if (!hasCachedChannels) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Failed to load channels: ${e.message}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun applyFetchedChannels(channels: List<Channel>, showToast: Boolean) {
+        allChannels.clear()
+        allChannels.addAll(channels)
+        setupCategories()
+        filterChannels(etSearch.text.toString())
+
+        if (isRunningOnTV() && displayedList.isNotEmpty()) {
+            rvChannels.requestFocus()
+        }
+
+        if (showToast) {
+            Toast.makeText(
+                this@MainActivity,
+                "Loaded ${allChannels.size} channels",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun parseFeedPayload(trimmed: String): ParsedFeedResult {
+        val fetchedList = ArrayList<Channel>()
+        var firstFallbackUrl: String? = null
+        var baseStreamUrl = ""
+
+        when {
+            trimmed.startsWith("[") -> {
+                val jsonArray = JSONArray(trimmed)
+                for (i in 0 until jsonArray.length()) {
+                    val item = jsonArray.opt(i)
+                    when (item) {
+                        is JSONObject -> {
+                            parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
+                        }
+                        is String -> {
+                            val str = item.trim()
+                            if (str.startsWith("http", ignoreCase = true)) {
+                                if (firstFallbackUrl == null) firstFallbackUrl = str
+                                if (baseStreamUrl.isEmpty()) baseStreamUrl = str
+                            }
+                        }
+                    }
+                }
+            }
+
+            trimmed.startsWith("{") -> {
+                val rootObj = JSONObject(trimmed)
+                val nestedArray = rootObj.optJSONArray("channels")
+                    ?: rootObj.optJSONArray("Channel")
+                    ?: rootObj.optJSONArray("data")
+
+                if (nestedArray != null) {
+                    for (i in 0 until nestedArray.length()) {
+                        val item = nestedArray.opt(i)
+                        if (item is JSONObject) {
+                            parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
+                        } else if (item is String && item.startsWith("http", ignoreCase = true)) {
+                            if (firstFallbackUrl == null) firstFallbackUrl = item.trim()
+                            if (baseStreamUrl.isEmpty()) baseStreamUrl = item.trim()
+                        }
+                    }
+                } else if (rootObj.has("name") && (rootObj.has("serverList") || rootObj.has("servers") || rootObj.has("url"))) {
+                    parseChannelObject(rootObj, baseStreamUrl)?.let { fetchedList.add(it) }
+                } else {
+                    val keys = rootObj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val value = rootObj.opt(key)
+                        when (value) {
+                            is JSONObject -> {
+                                parseChannelObject(value, baseStreamUrl)?.let { fetchedList.add(it) }
+                            }
+                            is String -> {
+                                val str = value.trim()
+                                if (str.startsWith("http", ignoreCase = true)) {
+                                    if (firstFallbackUrl == null) firstFallbackUrl = str
+                                    if (baseStreamUrl.isEmpty()) baseStreamUrl = str
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            trimmed.startsWith("#EXTM3U", ignoreCase = true) || trimmed.contains("#EXTINF", ignoreCase = true) -> {
+                fetchedList.addAll(parseM3uChannels(trimmed))
+            }
+
+            trimmed.startsWith("http", ignoreCase = true) -> {
+                firstFallbackUrl = trimmed.lines().first().trim()
             }
         }
 
-        Volley.newRequestQueue(this).add(stringRequest)
+        return ParsedFeedResult(fetchedList, firstFallbackUrl)
     }
 
     private fun resolveChannelUrl(rawUrl: String, baseStreamUrl: String): String {
@@ -1043,7 +1152,9 @@ class MainActivity : AppCompatActivity() {
         if (name.isEmpty() && parsedServers.isEmpty()) return null
 
         val resId = if (logo.isNotEmpty() && !logo.startsWith("http")) {
-            resources.getIdentifier(logo, "drawable", packageName)
+            drawableIdCache.getOrPut(logo) {
+                resources.getIdentifier(logo, "drawable", packageName)
+            }
         } else {
             0
         }

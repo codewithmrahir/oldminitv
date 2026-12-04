@@ -149,8 +149,9 @@ object StreamSourceFactory {
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
+            .setKeepPostFor302Redirects(true)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(20_000)
             .apply {
                 if (requestHeaders.isNotEmpty()) {
                     setDefaultRequestProperties(requestHeaders)
@@ -162,22 +163,13 @@ object StreamSourceFactory {
 
         resolved.mimeType?.let { mediaItemBuilder.setMimeType(it) }
 
-        if (resolved.mimeType == MimeTypes.APPLICATION_MPD) {
-            mediaItemBuilder.setLiveConfiguration(
-                MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(5_000L)
-                    .build()
-            )
-        }
-
         val drmSessionManager = buildDrmSessionManager(resolved, httpDataSourceFactory)
         val mediaItem = mediaItemBuilder.build()
 
         return when (resolved.mimeType) {
             MimeTypes.APPLICATION_MPD -> {
                 DashMediaSource.Factory(httpDataSourceFactory)
-                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
-                    .setFallbackTargetLiveOffsetMs(5_000L)
+                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(3))
                     .apply {
                         if (drmSessionManager != null) {
                             setDrmSessionManagerProvider { drmSessionManager }
@@ -187,8 +179,8 @@ object StreamSourceFactory {
             }
             MimeTypes.APPLICATION_M3U8 -> {
                 HlsMediaSource.Factory(httpDataSourceFactory)
-                    .setAllowChunklessPreparation(true)
-                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
+                    .setAllowChunklessPreparation(false)
+                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(3))
                     .apply {
                         if (drmSessionManager != null) {
                             setDrmSessionManagerProvider { drmSessionManager }
@@ -198,6 +190,7 @@ object StreamSourceFactory {
             }
             else -> {
                 DefaultMediaSourceFactory(httpDataSourceFactory)
+                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(3))
                     .apply {
                         if (drmSessionManager != null) {
                             setDrmSessionManagerProvider { drmSessionManager }
