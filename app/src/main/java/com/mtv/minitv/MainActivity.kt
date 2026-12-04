@@ -17,18 +17,17 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
@@ -40,6 +39,7 @@ import com.android.volley.Request
 import com.android.volley.toolbox.StringRequest
 import com.android.volley.toolbox.Volley
 import org.json.JSONArray
+import org.json.JSONObject
 
 
 class MainActivity : AppCompatActivity() {
@@ -255,11 +255,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupServerTabs(servers: List<String>) {
+    private fun getChannelServers(channel: Channel): List<StreamServer> {
+        return if (channel.servers.isNotEmpty()) {
+            channel.servers
+        } else {
+            channel.serverList.map { StreamServer(url = it) }
+        }
+    }
+
+    private fun setupServerTabs(channel: Channel) {
+        val servers = getChannelServers(channel)
         serverContainer.removeAllViews()
-        servers.forEachIndexed { index, _ ->
+        servers.forEachIndexed { index, server ->
             val btn = Button(this).apply {
-                text = "SERVER ${index + 1}"
+                text = server.label.ifBlank { "SERVER ${index + 1}" }
                 textSize = 10f
                 setTextColor(Color.WHITE)
                 setBackgroundResource(
@@ -289,10 +298,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectServer(index: Int) {
         val channel = currentSelectedChannel ?: return
-        if (index < 0 || index >= channel.serverList.size) return
+        val servers = getChannelServers(channel)
+        if (index < 0 || index >= servers.size) return
 
         currentServerIndex = index
-        playStream(channel.serverList[currentServerIndex])
+        playStream(servers[currentServerIndex], channel)
     }
 
     private fun setupSystemWindowInsets() {
@@ -332,6 +342,28 @@ class MainActivity : AppCompatActivity() {
 
             override fun afterTextChanged(s: Editable?) {}
         })
+    }
+
+    private fun parseHeaderString(raw: String): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        if (raw.isBlank()) return map
+        for (pair in raw.split('&', '\n')) {
+            val idx = pair.indexOf('=')
+            val colonIdx = pair.indexOf(':')
+            val splitIdx = when {
+                idx > 0 -> idx
+                colonIdx > 0 -> colonIdx
+                else -> -1
+            }
+            if (splitIdx > 0) {
+                val key = pair.substring(0, splitIdx).trim()
+                val value = pair.substring(splitIdx + 1).trim()
+                if (key.isNotEmpty() && value.isNotEmpty()) {
+                    map[key] = value
+                }
+            }
+        }
+        return map
     }
 
     private fun showKeyboard(view: View) {
@@ -380,29 +412,31 @@ class MainActivity : AppCompatActivity() {
     private fun onChannelSelected(channel: Channel) {
         currentSelectedChannel = channel
         currentServerIndex = 0
+        val servers = getChannelServers(channel)
         playerContainer.visibility = View.VISIBLE
-        setupServerTabs(channel.serverList)
+        setupServerTabs(channel)
         if (isRunningOnTV()) {
             toggleFullscreen(true)
         }
-        if (channel.serverList.isNotEmpty()) {
+        if (servers.isNotEmpty()) {
             selectServer(0)
         }
         fadeInControls()
         restartAutoHideTimer()
     }
 
+    @OptIn(UnstableApi::class)
     private fun initializePlayer() {
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory)
+        val trackSelector = DefaultTrackSelector(this).apply {
+            setParameters(
+                buildUponParameters()
+                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
+            )
+        }
 
         player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setTrackSelector(trackSelector)
             .build()
             .also { exoPlayer ->
                 playerView.player = exoPlayer
@@ -413,7 +447,8 @@ class MainActivity : AppCompatActivity() {
                 exoPlayer.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
                         val channel = currentSelectedChannel
-                        if (channel != null && currentServerIndex + 1 < channel.serverList.size) {
+                        val serverCount = channel?.let { getChannelServers(it).size } ?: 0
+                        if (channel != null && currentServerIndex + 1 < serverCount) {
                             val nextServerIndex = currentServerIndex + 1
                             Toast.makeText(
                                 this@MainActivity,
@@ -422,7 +457,11 @@ class MainActivity : AppCompatActivity() {
                             ).show()
                             selectServer(nextServerIndex)
                         } else {
-                            Toast.makeText(this@MainActivity, "Stream Offline", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Stream error: ${error.errorCodeName}",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     }
 
@@ -435,20 +474,16 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
-    private fun playStream(url: String) {
+    @OptIn(UnstableApi::class)
+    private fun playStream(server: StreamServer, channel: Channel? = currentSelectedChannel) {
         // 1. LibVLC ko band karein taaki CPU free rahe aur app hang na ho
         vlcMediaPlayer?.stop()
 
-        // 2. ExoPlayer video aur audio dono ek sath bina delay ke chalayega
+        // 2. ExoPlayer DASH (.mpd + ClearKey/Widevine + Headers) aur HLS dono handle karega
         player?.let { exo ->
             exo.volume = 1.0f
-            val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(url))
-            if (url.contains(".m3u8", ignoreCase = true)) {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            } else if (url.contains(".mpd", ignoreCase = true)) {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-            }
-            exo.setMediaItem(mediaItemBuilder.build())
+            val mediaSource = StreamSourceFactory.createMediaSource(server, channel)
+            exo.setMediaSource(mediaSource)
             exo.prepare()
             exo.playWhenReady = true
         }
@@ -758,74 +793,114 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchChannelsGist() {
-        // Beech ka commit hash hata kar end me ?t= lagaya hai
-        val baseUrl = "https://gist.githubusercontent.com/MaheshAmbaliya/6e6026afaa96c20a72c0ff89c5b57254/raw/channels.json"
-        val channelsJsonUrl = "$baseUrl?t=${System.currentTimeMillis()}"
+        val baseUrl = "https://minitv-b3742-default-rtdb.firebaseio.com/Channel.json"
+        fetchChannelsFromUrl("$baseUrl?t=${System.currentTimeMillis()}", depth = 0)
+    }
 
+    private fun fetchChannelsFromUrl(url: String, depth: Int) {
         val stringRequest = object : com.android.volley.toolbox.StringRequest(
             Method.GET,
-            channelsJsonUrl,
+            url,
             { response ->
                 try {
-                    val jsonArray = JSONArray(response)
+                    val trimmed = response.trim()
                     val fetchedList = ArrayList<Channel>()
+                    var firstFallbackUrl: String? = null
+                    var baseStreamUrl = ""
 
-                    for (i in 0 until jsonArray.length()) {
-                        val obj = jsonArray.getJSONObject(i)
-
-                        val id = obj.optString("id", "")
-                        val name = obj.optString("name", "")
-                        val logo = obj.optString("logo", "")
-                        val logoUrl = obj.optString("logoUrl", logo)
-                        val category = obj.optString("category", "All")
-
-                        val servers = ArrayList<String>()
-                        val serverArray = obj.optJSONArray("serverList")
-                        if (serverArray != null) {
-                            for (j in 0 until serverArray.length()) {
-                                servers.add(serverArray.getString(j))
+                    when {
+                        trimmed.startsWith("[") -> {
+                            val jsonArray = JSONArray(trimmed)
+                            for (i in 0 until jsonArray.length()) {
+                                val item = jsonArray.opt(i)
+                                when (item) {
+                                    is JSONObject -> {
+                                        parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
+                                    }
+                                    is String -> {
+                                        val str = item.trim()
+                                        if (str.startsWith("http", ignoreCase = true)) {
+                                            if (firstFallbackUrl == null) firstFallbackUrl = str
+                                            if (baseStreamUrl.isEmpty()) baseStreamUrl = str
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        // JSON ke logo naam se res/drawable check karein
-                        val resId = if (logo.isNotEmpty() && !logo.startsWith("http")) {
-                            resources.getIdentifier(logo, "drawable", packageName)
-                        } else {
-                            0
+                        trimmed.startsWith("{") -> {
+                            val rootObj = JSONObject(trimmed)
+                            val nestedArray = rootObj.optJSONArray("channels")
+                                ?: rootObj.optJSONArray("Channel")
+                                ?: rootObj.optJSONArray("data")
+
+                            if (nestedArray != null) {
+                                for (i in 0 until nestedArray.length()) {
+                                    val item = nestedArray.opt(i)
+                                    if (item is JSONObject) {
+                                        parseChannelObject(item, baseStreamUrl)?.let { fetchedList.add(it) }
+                                    } else if (item is String && item.startsWith("http", ignoreCase = true)) {
+                                        if (firstFallbackUrl == null) firstFallbackUrl = item.trim()
+                                        if (baseStreamUrl.isEmpty()) baseStreamUrl = item.trim()
+                                    }
+                                }
+                            } else if (rootObj.has("name") && (rootObj.has("serverList") || rootObj.has("servers") || rootObj.has("url"))) {
+                                parseChannelObject(rootObj, baseStreamUrl)?.let { fetchedList.add(it) }
+                            } else {
+                                val keys = rootObj.keys()
+                                while (keys.hasNext()) {
+                                    val key = keys.next()
+                                    val value = rootObj.opt(key)
+                                    when (value) {
+                                        is JSONObject -> {
+                                            parseChannelObject(value, baseStreamUrl)?.let { fetchedList.add(it) }
+                                        }
+                                        is String -> {
+                                            val str = value.trim()
+                                            if (str.startsWith("http", ignoreCase = true)) {
+                                                if (firstFallbackUrl == null) firstFallbackUrl = str
+                                                if (baseStreamUrl.isEmpty()) baseStreamUrl = str
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        // Saare 6 arguments match karke Channel object add karein
-                        fetchedList.add(
-                            Channel(
-                                id = id,
-                                name = name,
-                                logo = logo,
-                                logoUrl = logoUrl,
-                                logoResId = resId,
-                                category = category,
-                                serverList = servers
-                            )
-                        )
+                        trimmed.startsWith("#EXTM3U", ignoreCase = true) || trimmed.contains("#EXTINF", ignoreCase = true) -> {
+                            fetchedList.addAll(parseM3uChannels(trimmed))
+                        }
+
+                        trimmed.startsWith("http", ignoreCase = true) -> {
+                            firstFallbackUrl = trimmed.lines().first().trim()
+                        }
                     }
 
-                    // Channels list update
-                    allChannels.clear()
-                    allChannels.addAll(fetchedList)
+                    if (fetchedList.isEmpty() && firstFallbackUrl != null && depth < 2) {
+                        val nextUrl = firstFallbackUrl
+                        fetchChannelsFromUrl(nextUrl, depth + 1)
+                    } else if (fetchedList.isNotEmpty()) {
+                        allChannels.clear()
+                        allChannels.addAll(fetchedList)
+                        allChannels.sortBy { it.name.lowercase() }
+                        filterChannels(etSearch.text.toString())
 
-                    allChannels.sortBy { it.name.lowercase() }
+                        if (isRunningOnTV() && displayedList.isNotEmpty()) {
+                            rvChannels.requestFocus()
+                        }
 
-                    filterChannels(etSearch.text.toString())
-
-                    if (isRunningOnTV() && displayedList.isNotEmpty()) {
-                        rvChannels.requestFocus()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Loaded ${allChannels.size} channels",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "No channels found in feed",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
-
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Loaded ${allChannels.size} channels",
-                        Toast.LENGTH_SHORT
-                    ).show()
-
                 } catch (e: Exception) {
                     e.printStackTrace()
                     Toast.makeText(
@@ -854,5 +929,318 @@ class MainActivity : AppCompatActivity() {
         }
 
         Volley.newRequestQueue(this).add(stringRequest)
+    }
+
+    private fun resolveChannelUrl(rawUrl: String, baseStreamUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        if (baseStreamUrl.isEmpty()) return trimmed
+        val cleanBase = baseStreamUrl.trimEnd('/')
+        val cleanPath = trimmed.trimStart('/')
+        return "$cleanBase/$cleanPath"
+    }
+
+    private fun parseChannelObject(obj: JSONObject, baseStreamUrl: String): Channel? {
+        val id = obj.optString("id", "")
+        val name = obj.optString("name", obj.optString("title", "")).trim()
+        val logo = obj.optString("logo", obj.optString("tvgLogo", ""))
+        val logoUrl = obj.optString("logoUrl", logo)
+        val category = obj.optString("category", obj.optString("group", "All")).ifBlank { "All" }
+
+        val channelHeaders = extractHeaders(obj)
+        val channelDrmScheme = extractDrmScheme(obj)
+        val channelDrmLicense = extractDrmLicense(obj)
+        val channelKeyId = obj.optString("keyId", obj.optString("kid", ""))
+        val channelKey = obj.optString("key", "")
+        val channelMime = StreamSourceFactory.normalizeMimeType(
+            obj.optString("mimeType", obj.optString("type", ""))
+        )
+
+        val serversUrlList = ArrayList<String>()
+        val parsedServers = ArrayList<StreamServer>()
+        val serverArray = obj.optJSONArray("serverList") ?: obj.optJSONArray("servers")
+        if (serverArray != null) {
+            for (j in 0 until serverArray.length()) {
+                val rawItem = serverArray.opt(j)
+                if (rawItem is JSONObject) {
+                    val rawUrl = rawItem.optString(
+                        "url",
+                        rawItem.optString("streamUrl", rawItem.optString("mpd", rawItem.optString("link", "")))
+                    )
+                    val sUrl = resolveChannelUrl(rawUrl, baseStreamUrl)
+                    if (sUrl.isNotEmpty()) {
+                        val sHeaders = LinkedHashMap(channelHeaders).apply {
+                            putAll(extractHeaders(rawItem))
+                        }
+                        val sScheme = extractDrmScheme(rawItem).ifBlank { channelDrmScheme }
+                        val sLicense = extractDrmLicense(rawItem).ifBlank { channelDrmLicense }
+                        val sKeyId = rawItem.optString("keyId", rawItem.optString("kid", channelKeyId))
+                        val sKey = rawItem.optString("key", channelKey)
+                        val sMime = StreamSourceFactory.normalizeMimeType(
+                            rawItem.optString("mimeType", rawItem.optString("type", ""))
+                        ) ?: channelMime
+                        val sLabel = rawItem.optString("label", rawItem.optString("name", ""))
+
+                        serversUrlList.add(sUrl)
+                        parsedServers.add(
+                            StreamServer(
+                                url = sUrl,
+                                label = sLabel,
+                                mimeType = sMime,
+                                drmScheme = sScheme,
+                                drmLicense = sLicense,
+                                keyId = sKeyId,
+                                key = sKey,
+                                headers = sHeaders
+                            )
+                        )
+                    }
+                } else {
+                    val sUrl = resolveChannelUrl(serverArray.optString(j, ""), baseStreamUrl)
+                    if (sUrl.isNotEmpty() && sUrl != "null") {
+                        serversUrlList.add(sUrl)
+                        parsedServers.add(
+                            StreamServer(
+                                url = sUrl,
+                                mimeType = channelMime,
+                                drmScheme = channelDrmScheme,
+                                drmLicense = channelDrmLicense,
+                                keyId = channelKeyId,
+                                key = channelKey,
+                                headers = channelHeaders
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Also support single-URL channel object ("url" / "streamUrl" / "mpd" / "server")
+        if (parsedServers.isEmpty()) {
+            val singleRaw = obj.optString(
+                "url",
+                obj.optString("streamUrl", obj.optString("mpd", obj.optString("server", "")))
+            )
+            val singleUrl = resolveChannelUrl(singleRaw, baseStreamUrl)
+            if (singleUrl.isNotEmpty()) {
+                serversUrlList.add(singleUrl)
+                parsedServers.add(
+                    StreamServer(
+                        url = singleUrl,
+                        mimeType = channelMime,
+                        drmScheme = channelDrmScheme,
+                        drmLicense = channelDrmLicense,
+                        keyId = channelKeyId,
+                        key = channelKey,
+                        headers = channelHeaders
+                    )
+                )
+            }
+        }
+
+        if (name.isEmpty() && parsedServers.isEmpty()) return null
+
+        val resId = if (logo.isNotEmpty() && !logo.startsWith("http")) {
+            resources.getIdentifier(logo, "drawable", packageName)
+        } else {
+            0
+        }
+
+        return Channel(
+            id = id,
+            name = name.ifEmpty { "Channel" },
+            logo = logo,
+            logoUrl = logoUrl,
+            logoResId = resId,
+            category = category,
+            serverList = serversUrlList,
+            servers = parsedServers,
+            drmScheme = channelDrmScheme,
+            drmLicense = channelDrmLicense,
+            keyId = channelKeyId,
+            key = channelKey,
+            headers = channelHeaders,
+            mimeType = channelMime
+        )
+    }
+
+    private fun parseM3uChannels(playlist: String): List<Channel> {
+        val result = ArrayList<Channel>()
+        var currentName = ""
+        var currentLogo = ""
+        var currentCategory = "All"
+        var currentDrmScheme = ""
+        var currentDrmLicense = ""
+        val currentHeaders = LinkedHashMap<String, String>()
+
+        for (rawLine in playlist.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+
+            when {
+                line.startsWith("#EXTINF", ignoreCase = true) -> {
+                    currentName = line.substringAfterLast(',', "").trim()
+                    currentLogo = extractM3uAttr(line, "tvg-logo")
+                    currentCategory = extractM3uAttr(line, "group-title").ifBlank { "All" }
+                }
+
+                line.startsWith("#KODIPROP:", ignoreCase = true) -> {
+                    val prop = line.substringAfter("#KODIPROP:", "").trim()
+                    val key = prop.substringBefore('=', "").trim().lowercase()
+                    val value = prop.substringAfter('=', "").trim()
+                    when (key) {
+                        "inputstream.adaptive.license_type" -> {
+                            currentDrmScheme = when {
+                                value.contains("clearkey", ignoreCase = true) -> "clearkey"
+                                value.contains("widevine", ignoreCase = true) -> "widevine"
+                                value.contains("playready", ignoreCase = true) -> "playready"
+                                else -> value
+                            }
+                        }
+                        "inputstream.adaptive.license_key" -> {
+                            currentDrmLicense = value
+                        }
+                        "inputstream.adaptive.stream_headers",
+                        "inputstream.adaptive.manifest_headers" -> {
+                            currentHeaders.putAll(parseHeaderString(value))
+                        }
+                    }
+                }
+
+                line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
+                    val opt = line.substringAfter("#EXTVLCOPT:", "").trim()
+                    val key = opt.substringBefore('=', "").trim().lowercase()
+                    val value = opt.substringAfter('=', "").trim()
+                    when (key) {
+                        "http-user-agent" -> currentHeaders["User-Agent"] = value
+                        "http-referrer", "http-referer" -> currentHeaders["Referer"] = value
+                        "http-origin" -> currentHeaders["Origin"] = value
+                    }
+                }
+
+                line.startsWith("#EXTHTTP:", ignoreCase = true) -> {
+                    val jsonStr = line.substringAfter("#EXTHTTP:", "").trim()
+                    try {
+                        val obj = JSONObject(jsonStr)
+                        val iter = obj.keys()
+                        while (iter.hasNext()) {
+                            val k = iter.next()
+                            val v = obj.optString(k, "")
+                            if (k.isNotBlank() && v.isNotBlank()) currentHeaders[k] = v
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                !line.startsWith("#") -> {
+                    val server = StreamServer(
+                        url = line,
+                        drmScheme = currentDrmScheme,
+                        drmLicense = currentDrmLicense,
+                        headers = LinkedHashMap(currentHeaders)
+                    )
+                    result.add(
+                        Channel(
+                            id = "${result.size + 1}",
+                            name = currentName.ifBlank { "Channel ${result.size + 1}" },
+                            logo = currentLogo,
+                            logoUrl = currentLogo,
+                            category = currentCategory,
+                            serverList = listOf(line),
+                            servers = listOf(server),
+                            drmScheme = currentDrmScheme,
+                            drmLicense = currentDrmLicense,
+                            headers = LinkedHashMap(currentHeaders)
+                        )
+                    )
+                    currentName = ""
+                    currentLogo = ""
+                    currentCategory = "All"
+                    currentDrmScheme = ""
+                    currentDrmLicense = ""
+                    currentHeaders.clear()
+                }
+            }
+        }
+        return result
+    }
+
+    private fun extractM3uAttr(line: String, attrName: String): String {
+        val regex = Regex("""$attrName\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+        return regex.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    private fun extractDrmScheme(obj: JSONObject): String {
+        return obj.optString(
+            "drmScheme",
+            obj.optString("drm_scheme", obj.optString("drmType", ""))
+        ).trim()
+    }
+
+    private fun extractDrmLicense(obj: JSONObject): String {
+        val direct = obj.optString(
+            "drmLicense",
+            obj.optString(
+                "drm_license",
+                obj.optString(
+                    "licenseUrl",
+                    obj.optString("license", obj.optString("clearKey", obj.optString("clearkey", "")))
+                )
+            )
+        ).trim()
+        if (direct.isNotEmpty()) return direct
+
+        // Also support "keys": {"kid": "key"} or "keys": [{"keyId": "...", "key": "..."}]
+        val keysObj = obj.optJSONObject("keys")
+        if (keysObj != null) {
+            val pairs = ArrayList<String>()
+            val iter = keysObj.keys()
+            while (iter.hasNext()) {
+                val kid = iter.next()
+                val k = keysObj.optString(kid, "")
+                if (kid.isNotBlank() && k.isNotBlank()) pairs.add("$kid:$k")
+            }
+            if (pairs.isNotEmpty()) return pairs.joinToString(",")
+        }
+
+        val keysArr = obj.optJSONArray("keys")
+        if (keysArr != null) {
+            val pairs = ArrayList<String>()
+            for (i in 0 until keysArr.length()) {
+                val item = keysArr.optJSONObject(i) ?: continue
+                val kid = item.optString("keyId", item.optString("kid", ""))
+                val k = item.optString("key", item.optString("k", ""))
+                if (kid.isNotBlank() && k.isNotBlank()) pairs.add("$kid:$k")
+            }
+            if (pairs.isNotEmpty()) return pairs.joinToString(",")
+        }
+
+        return ""
+    }
+
+    private fun extractHeaders(obj: JSONObject): Map<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        val headersObj = obj.optJSONObject("headers")
+        if (headersObj != null) {
+            val keys = headersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = headersObj.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    headers[k] = v
+                }
+            }
+        }
+        val ua = obj.optString("userAgent", obj.optString("user-agent", ""))
+        if (ua.isNotBlank()) headers["User-Agent"] = ua
+        val referer = obj.optString("referer", obj.optString("Referer", ""))
+        if (referer.isNotBlank()) headers["Referer"] = referer
+        val origin = obj.optString("origin", obj.optString("Origin", ""))
+        if (origin.isNotBlank()) headers["Origin"] = origin
+        val cookie = obj.optString("cookie", obj.optString("Cookie", ""))
+        if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        return headers
     }
 }

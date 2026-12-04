@@ -10,18 +10,17 @@ import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 
@@ -35,6 +34,8 @@ class PlayerActivity : AppCompatActivity() {
 
     // LibVLC Audio Engine Helper Instance
     private var vlcAudioPlayer: VlcAudioPlayer? = null
+
+    private var currentChannel: Channel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,10 +52,15 @@ class PlayerActivity : AppCompatActivity() {
         vlcAudioPlayer = VlcAudioPlayer(this)
 
         val channel = intent.getSerializableExtra("CHANNEL_DATA") as? Channel
-        if (channel != null && channel.serverList.isNotEmpty()) {
-            setupServerButtons(channel.serverList)
+        currentChannel = channel
+        val servers = channel?.let {
+            if (it.servers.isNotEmpty()) it.servers else it.serverList.map { url -> StreamServer(url = url) }
+        }.orEmpty()
+
+        if (servers.isNotEmpty()) {
+            setupServerButtons(servers)
             initializePlayer()
-            playStream(channel.serverList[0])
+            playStream(servers[0])
         } else {
             Toast.makeText(this, "No stream available for this channel", Toast.LENGTH_SHORT).show()
             finish()
@@ -63,11 +69,11 @@ class PlayerActivity : AppCompatActivity() {
         setupControls()
     }
 
-    private fun setupServerButtons(servers: List<String>) {
+    private fun setupServerButtons(servers: List<StreamServer>) {
         serverContainer.removeAllViews()
-        servers.forEachIndexed { index, url ->
+        servers.forEachIndexed { index, server ->
             val btn = Button(this).apply {
-                text = "Server ${index + 1}"
+                text = server.label.ifBlank { "Server ${index + 1}" }
                 textSize = 12f
                 setTextColor(Color.WHITE)
 
@@ -95,24 +101,25 @@ class PlayerActivity : AppCompatActivity() {
                         this@PlayerActivity,
                         R.drawable.bg_server_selected
                     )
-                    playStream(url)
+                    playStream(server)
                 }
             }
             serverContainer.addView(btn)
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun initializePlayer() {
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory)
+        val trackSelector = DefaultTrackSelector(this).apply {
+            setParameters(
+                buildUponParameters()
+                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
+            )
+        }
 
         player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setTrackSelector(trackSelector)
             .build()
             .also { exoPlayer ->
                 playerView.player = exoPlayer
@@ -124,7 +131,7 @@ class PlayerActivity : AppCompatActivity() {
                     override fun onPlayerError(error: PlaybackException) {
                         Toast.makeText(
                             this@PlayerActivity,
-                            "Server offline or stream format unsupported. Try another server.",
+                            "Server offline or stream format unsupported (${error.errorCodeName}).",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -138,24 +145,21 @@ class PlayerActivity : AppCompatActivity() {
             }
     }
 
-    private fun playStream(url: String) {
+    @OptIn(UnstableApi::class)
+    private fun playStream(server: StreamServer) {
+        val resolved = StreamSourceFactory.resolveServer(server, currentChannel)
         // 1. ExoPlayer par Video chalayein
         player?.let { exoPlayer ->
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
-
-            val mediaItem = MediaItem.Builder()
-                .setUri(Uri.parse(url))
-                .setMimeType(if (url.contains(".m3u8")) MimeTypes.APPLICATION_M3U8 else null)
-                .build()
-
-            exoPlayer.setMediaItem(mediaItem)
+            val mediaSource = StreamSourceFactory.createMediaSource(server, currentChannel)
+            exoPlayer.setMediaSource(mediaSource)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
 
         // 2. Parallel mein LibVLC se Audio chalayein
-        vlcAudioPlayer?.playAudio(url)
+        vlcAudioPlayer?.playAudio(resolved.url)
     }
 
     private fun setupControls() {
