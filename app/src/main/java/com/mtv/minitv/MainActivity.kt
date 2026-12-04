@@ -27,6 +27,7 @@ import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -102,6 +103,9 @@ class MainActivity : AppCompatActivity() {
     private val drawableIdCache = HashMap<String, Int>()
     @Volatile
     private var lastAppliedFeedSignature: String = ""
+    @Volatile
+    private var hasFreshNetworkFeed: Boolean = false
+    private var retriedCurrentChannelOnAuthError: Boolean = false
 
     private fun isRunningOnTV(): Boolean {
         return try {
@@ -341,19 +345,29 @@ class MainActivity : AppCompatActivity() {
     private fun parseHeaderString(raw: String): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         if (raw.isBlank()) return map
-        for (pair in raw.split('&', '\n')) {
-            val idx = pair.indexOf('=')
-            val colonIdx = pair.indexOf(':')
-            val splitIdx = when {
-                idx > 0 -> idx
-                colonIdx > 0 -> colonIdx
-                else -> -1
-            }
-            if (splitIdx > 0) {
-                val key = pair.substring(0, splitIdx).trim()
-                val value = pair.substring(splitIdx + 1).trim()
-                if (key.isNotEmpty() && value.isNotEmpty()) {
-                    map[key] = value
+        val boundaryRegex = Regex(
+            """&(?=(?:User-Agent|user-agent|useragent|ua|Referer|referer|referrer|Origin|origin|Cookie|cookie|Authorization|authorization|auth)\s*[=:])""",
+            RegexOption.IGNORE_CASE
+        )
+        for (line in raw.split('|', '\n')) {
+            val parts = line.split(boundaryRegex)
+            for (pair in parts) {
+                val trimmedPair = pair.trim()
+                if (trimmedPair.isEmpty()) continue
+                val eqIdx = trimmedPair.indexOf('=')
+                val colonIdx = trimmedPair.indexOf(':')
+                val splitIdx = when {
+                    colonIdx > 0 && (eqIdx == -1 || colonIdx < eqIdx) &&
+                        !trimmedPair.substring(0, colonIdx).contains("http", ignoreCase = true) -> colonIdx
+                    eqIdx > 0 -> eqIdx
+                    else -> -1
+                }
+                if (splitIdx > 0) {
+                    val key = trimmedPair.substring(0, splitIdx).trim()
+                    val value = trimmedPair.substring(splitIdx + 1).trim().trim('"', '\'')
+                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                        map[key] = value
+                    }
                 }
             }
         }
@@ -407,6 +421,7 @@ class MainActivity : AppCompatActivity() {
     private fun onChannelSelected(channel: Channel) {
         currentSelectedChannel = channel
         currentServerIndex = 0
+        retriedCurrentChannelOnAuthError = false
         val servers = getChannelServers(channel)
         playerContainer.visibility = View.VISIBLE
         setupServerTabs(channel)
@@ -454,6 +469,7 @@ class MainActivity : AppCompatActivity() {
                             return
                         }
 
+                        val httpCause = findHttpErrorCause(error)
                         val channel = currentSelectedChannel
                         val serverCount = channel?.let { getChannelServers(it).size } ?: 0
                         if (channel != null && currentServerIndex + 1 < serverCount) {
@@ -464,10 +480,24 @@ class MainActivity : AppCompatActivity() {
                                 Toast.LENGTH_SHORT
                             ).show()
                             selectServer(nextServerIndex)
-                        } else {
+                        } else if (channel != null &&
+                            !retriedCurrentChannelOnAuthError &&
+                            httpCause != null &&
+                            (httpCause.responseCode == 401 || httpCause.responseCode == 403)
+                        ) {
+                            retriedCurrentChannelOnAuthError = true
                             Toast.makeText(
                                 this@MainActivity,
-                                "Stream error: ${error.errorCodeName}",
+                                "Refreshing stream token...",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            refreshFeedAndRetryChannel(channel)
+                        } else {
+                            val codeLabel = httpCause?.let { "HTTP ${it.responseCode} (${error.errorCodeName})" }
+                                ?: error.errorCodeName
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Stream error: $codeLabel",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -808,6 +838,43 @@ class MainActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    @OptIn(UnstableApi::class)
+    private fun findHttpErrorCause(error: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+        var current = error
+        while (current != null) {
+            if (current is HttpDataSource.InvalidResponseCodeException) {
+                return current
+            }
+            current = current.cause
+        }
+        return null
+    }
+
+    private fun refreshFeedAndRetryChannel(targetChannel: Channel) {
+        val baseUrl = "https://minitv-b3742-default-rtdb.firebaseio.com/Channel.json"
+        val prefs = getSharedPreferences("MiniTvChannelCache", Context.MODE_PRIVATE)
+        fetchExecutor.execute {
+            fetchChannelsFromUrlSync(baseUrl, prefs, depth = 0)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val refreshed = allChannels.firstOrNull {
+                        (targetChannel.id.isNotEmpty() && it.id == targetChannel.id) ||
+                            it.name.equals(targetChannel.name, ignoreCase = true)
+                    }
+                    if (refreshed != null) {
+                        currentSelectedChannel = refreshed
+                        currentServerIndex = 0
+                        setupServerTabs(refreshed)
+                        val servers = getChannelServers(refreshed)
+                        if (servers.isNotEmpty()) {
+                            playStream(servers[0], refreshed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun fetchChannelsGist() {
         val baseUrl = "https://minitv-b3742-default-rtdb.firebaseio.com/Channel.json"
         val prefs = getSharedPreferences("MiniTvChannelCache", Context.MODE_PRIVATE)
@@ -831,7 +898,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 2. Fast background refresh with GZIP + connection reuse + ETag
+            // 2. Always fetch fresh feed in background so stream tokens & Firebase updates stay fresh
             fetchChannelsFromUrlSync(baseUrl, prefs, depth = 0)
         }
     }
@@ -845,30 +912,25 @@ class MainActivity : AppCompatActivity() {
         url: String,
         prefs: android.content.SharedPreferences,
         depth: Int
-    ) {
+    ): Boolean {
         var connection: HttpURLConnection? = null
         val hasCachedChannels = lastAppliedFeedSignature.isNotEmpty()
         try {
-            val cachedEtag = if (depth == 0) prefs.getString("cached_etag", null) else null
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8_000
                 readTimeout = 10_000
                 instanceFollowRedirects = true
+                useCaches = false
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile)")
                 setRequestProperty("Accept", "application/json, text/plain, */*")
                 setRequestProperty("Accept-Encoding", "gzip")
-                if (!cachedEtag.isNullOrBlank() && hasCachedChannels) {
-                    setRequestProperty("If-None-Match", cachedEtag)
-                }
+                setRequestProperty("Cache-Control", "no-cache")
             }
 
             val statusCode = connection.responseCode
-            if (statusCode == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                return
-            }
             if (statusCode !in 200..299) {
-                if (!hasCachedChannels) {
+                if (!hasCachedChannels && depth == 0) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
                             Toast.makeText(
@@ -879,7 +941,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                return
+                return false
             }
 
             val inputStream = if ("gzip".equals(connection.contentEncoding, ignoreCase = true)) {
@@ -890,22 +952,17 @@ class MainActivity : AppCompatActivity() {
             val rawResponse = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use {
                 it.readText()
             }
-            val newEtag = connection.getHeaderField("ETag")
             val trimmed = rawResponse.trim()
             val parsed = parseFeedPayload(trimmed)
 
             if (parsed.channels.isEmpty() && parsed.fallbackUrl != null && depth < 2) {
-                fetchChannelsFromUrlSync(parsed.fallbackUrl, prefs, depth + 1)
-                return
+                return fetchChannelsFromUrlSync(parsed.fallbackUrl, prefs, depth + 1)
             }
 
             if (parsed.channels.isNotEmpty()) {
+                hasFreshNetworkFeed = true
                 val newSig = "${trimmed.length}:${trimmed.hashCode()}"
-                prefs.edit().apply {
-                    putString("cached_raw_feed", trimmed)
-                    if (!newEtag.isNullOrBlank()) putString("cached_etag", newEtag)
-                    apply()
-                }
+                prefs.edit().putString("cached_raw_feed", trimmed).apply()
 
                 if (newSig != lastAppliedFeedSignature) {
                     val hadChannelsBefore = lastAppliedFeedSignature.isNotEmpty()
@@ -916,7 +973,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-            } else if (!hasCachedChannels) {
+                return true
+            } else if (!hasCachedChannels && depth == 0) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         Toast.makeText(
@@ -929,7 +987,7 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            if (!hasCachedChannels) {
+            if (!hasCachedChannels && depth == 0) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         Toast.makeText(
@@ -943,6 +1001,7 @@ class MainActivity : AppCompatActivity() {
         } finally {
             connection?.disconnect()
         }
+        return false
     }
 
     private fun applyFetchedChannels(channels: List<Channel>, showToast: Boolean) {
@@ -1214,7 +1273,8 @@ class MainActivity : AppCompatActivity() {
                             currentDrmLicense = value
                         }
                         "inputstream.adaptive.stream_headers",
-                        "inputstream.adaptive.manifest_headers" -> {
+                        "inputstream.adaptive.manifest_headers",
+                        "inputstream.adaptive.play_headers" -> {
                             currentHeaders.putAll(parseHeaderString(value))
                         }
                     }
@@ -1223,11 +1283,12 @@ class MainActivity : AppCompatActivity() {
                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                     val opt = line.substringAfter("#EXTVLCOPT:", "").trim()
                     val key = opt.substringBefore('=', "").trim().lowercase()
-                    val value = opt.substringAfter('=', "").trim()
+                    val value = opt.substringAfter('=', "").trim().trim('"', '\'')
                     when (key) {
-                        "http-user-agent" -> currentHeaders["User-Agent"] = value
-                        "http-referrer", "http-referer" -> currentHeaders["Referer"] = value
-                        "http-origin" -> currentHeaders["Origin"] = value
+                        "http-user-agent" -> if (value.isNotEmpty()) currentHeaders["User-Agent"] = value
+                        "http-referrer", "http-referer" -> if (value.isNotEmpty()) currentHeaders["Referer"] = value
+                        "http-origin" -> if (value.isNotEmpty()) currentHeaders["Origin"] = value
+                        "http-cookie" -> if (value.isNotEmpty()) currentHeaders["Cookie"] = value
                     }
                 }
 

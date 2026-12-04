@@ -41,8 +41,8 @@ object StreamSourceFactory {
     fun resolveServer(server: StreamServer, channel: Channel? = null): ResolvedStream {
         val rawUrl = server.url.trim()
         val headers = LinkedHashMap<String, String>()
-        channel?.headers?.let { headers.putAll(it) }
-        headers.putAll(server.headers)
+        channel?.headers?.forEach { (k, v) -> putNormalizedHeader(headers, k, v) }
+        server.headers.forEach { (k, v) -> putNormalizedHeader(headers, k, v) }
 
         var cleanUrl = rawUrl
         var drmScheme = server.drmScheme.ifBlank { channel?.drmScheme.orEmpty() }
@@ -58,13 +58,25 @@ object StreamSourceFactory {
 
         // Support pipe-separated params:
         // e.g. https://.../manifest.mpd|drmScheme=clearkey&drmLicense=kid:key&Referer=https://...
+        // or   https://.../manifest.mpd|Cookie=__hdnea__=st=123~exp=456&User-Agent=...
         // or   https://.../manifest.mpd|kid:key
         val pipeIndex = rawUrl.indexOf('|')
         if (pipeIndex != -1) {
             cleanUrl = rawUrl.substring(0, pipeIndex).trim()
             val paramPart = rawUrl.substring(pipeIndex + 1).trim()
             if (paramPart.isNotEmpty()) {
-                val tokens = paramPart.split('&', '|')
+                val pipeSegments = paramPart.split('|')
+                val tokens = ArrayList<String>()
+                val boundaryRegex = Regex(
+                    """&(?=(?:drmScheme|drm_scheme|drm|drmType|drmLicense|drm_license|license|licenseUrl|clearkey|key|mimeType|mime|type|format|User-Agent|user-agent|useragent|ua|Referer|referer|referrer|Origin|origin|Cookie|cookie|Authorization|authorization|auth)=)""",
+                    RegexOption.IGNORE_CASE
+                )
+                for (seg in pipeSegments) {
+                    val trimmedSeg = seg.trim()
+                    if (trimmedSeg.isEmpty()) continue
+                    tokens.addAll(trimmedSeg.split(boundaryRegex))
+                }
+
                 for (token in tokens) {
                     val eqIndex = token.indexOf('=')
                     if (eqIndex == -1) {
@@ -75,8 +87,8 @@ object StreamSourceFactory {
                         }
                         continue
                     }
-                    val paramKey = decodeParam(token.substring(0, eqIndex)).trim()
-                    val paramVal = decodeParam(token.substring(eqIndex + 1)).trim()
+                    val paramKey = decodeParamSafe(token.substring(0, eqIndex)).trim()
+                    val paramVal = decodeParamSafe(token.substring(eqIndex + 1)).trim()
                     when (paramKey.lowercase()) {
                         "drmscheme", "drm_scheme", "drm", "drmtype" -> drmScheme = paramVal
                         "drmlicense", "drm_license", "license", "licenseurl", "clearkey", "key" -> {
@@ -86,12 +98,12 @@ object StreamSourceFactory {
                             }
                         }
                         "mimetype", "mime", "type", "format" -> mimeType = normalizeMimeType(paramVal)
-                        "user-agent", "useragent", "ua" -> headers["User-Agent"] = paramVal
-                        "referer", "referrer" -> headers["Referer"] = paramVal
-                        "origin" -> headers["Origin"] = paramVal
-                        "cookie" -> headers["Cookie"] = paramVal
-                        "authorization", "auth" -> headers["Authorization"] = paramVal
-                        else -> if (paramVal.isNotEmpty()) headers[paramKey] = paramVal
+                        "user-agent", "useragent", "ua" -> putNormalizedHeader(headers, "User-Agent", paramVal)
+                        "referer", "referrer" -> putNormalizedHeader(headers, "Referer", paramVal)
+                        "origin" -> putNormalizedHeader(headers, "Origin", paramVal)
+                        "cookie" -> putNormalizedHeader(headers, "Cookie", paramVal)
+                        "authorization", "auth" -> putNormalizedHeader(headers, "Authorization", paramVal)
+                        else -> if (paramVal.isNotEmpty()) putNormalizedHeader(headers, paramKey, paramVal)
                     }
                 }
             }
@@ -129,6 +141,34 @@ object StreamSourceFactory {
             clearKeyPairs = clearKeyPairs,
             headers = headers
         )
+    }
+
+    private fun putNormalizedHeader(map: MutableMap<String, String>, rawKey: String, rawValue: String) {
+        val key = rawKey.trim()
+        val value = rawValue.trim()
+        if (key.isEmpty() || value.isEmpty()) return
+        val canonicalKey = when (key.lowercase()) {
+            "user-agent", "useragent", "user_agent", "ua" -> "User-Agent"
+            "referer", "referrer" -> "Referer"
+            "origin" -> "Origin"
+            "cookie", "cookies" -> "Cookie"
+            "authorization", "auth" -> "Authorization"
+            else -> key
+        }
+        val existingKey = map.keys.firstOrNull { it.equals(canonicalKey, ignoreCase = true) }
+        if (existingKey != null && existingKey != canonicalKey) {
+            map.remove(existingKey)
+        }
+        map[canonicalKey] = value
+    }
+
+    private fun decodeParamSafe(value: String): String {
+        if (!value.contains('%')) return value
+        return try {
+            URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+        } catch (_: Exception) {
+            value
+        }
     }
 
     fun createMediaSource(server: StreamServer, channel: Channel? = null): MediaSource {
@@ -354,14 +394,6 @@ object StreamSourceFactory {
             Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         } else {
             value.trim().trimEnd('=').replace('+', '-').replace('/', '_')
-        }
-    }
-
-    private fun decodeParam(value: String): String {
-        return try {
-            URLDecoder.decode(value, "UTF-8")
-        } catch (_: Exception) {
-            value
         }
     }
 }
